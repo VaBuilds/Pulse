@@ -76,6 +76,7 @@ class RetryableSendError(Exception):
 
 
 def get_redis():
+    """Return a Redis client, created once and reused across warm invocations."""
     global _redis_client
     if _redis_client is None:
         _redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
@@ -83,6 +84,7 @@ def get_redis():
 
 
 def get_db_connection():
+    """Open a new Postgres connection; callers are responsible for closing it."""
     return psycopg2.connect(
         host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASSWORD
     )
@@ -201,6 +203,11 @@ def record_delivery_attempt(
 
 
 def handler(event, context):
+    """Process an SQS batch and return the IDs of messages SQS should retry.
+
+    Uses the partial batch response format, so only the messages listed in
+    batchItemFailures are redelivered; the rest are deleted from the queue.
+    """
     batch_item_failures = []
 
     for record in event.get("Records", []):
