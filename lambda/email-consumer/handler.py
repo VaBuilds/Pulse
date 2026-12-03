@@ -69,6 +69,10 @@ _redis_client = None
 _ses_client = None
 
 
+class PermanentSendError(Exception):
+    """A failure that will repeat on every retry (for example, no recipient)."""
+
+
 def get_redis():
     global _redis_client
     if _redis_client is None:
@@ -115,9 +119,13 @@ def release_claim(job_id: str, channel: str) -> None:
 def send_email(notification: dict) -> str:
     """Send the notification as a plain-text email via SES and return the
     SES message ID."""
+    recipient = (notification.get("recipientEmail") or "").strip()
+    if not recipient:
+        raise PermanentSendError("recipientEmail is required for the EMAIL channel")
+
     response = get_ses().send_email(
         Source=SES_SENDER,
-        Destination={"ToAddresses": [notification["recipientEmail"]]},
+        Destination={"ToAddresses": [recipient]},
         Message={
             "Subject": {"Data": notification.get("subject") or "(no subject)"},
             "Body": {"Text": {"Data": notification["body"]}},
@@ -133,7 +141,13 @@ def record_delivery_attempt(
     success: bool,
     ses_message_id: str | None = None,
     error_message: str | None = None,
+    final: bool = False,
 ) -> None:
+    """Insert a delivery_attempts row and update the job's status.
+
+    A failure only marks the job FAILED when it is final: either a permanent
+    error, or the last attempt before SQS moves the message to the DLQ.
+    """
     conn = get_db_connection()
     try:
         with conn, conn.cursor() as cur:
@@ -159,11 +173,11 @@ def record_delivery_attempt(
                     """,
                     (job_id, channel, attempt_number, (error_message or "")[:1000]),
                 )
-                # Only flip the job to a terminal FAILED state once SQS is
-                # about to give up on it (next receive sends it to the DLQ).
-                # Otherwise a message that fails once but succeeds on retry
-                # would have been incorrectly marked FAILED already.
-                if attempt_number >= MAX_RECEIVE_COUNT:
+                # Only flip the job to a terminal FAILED state once retrying
+                # cannot help: a permanent error, or SQS is about to give up
+                # (next receive sends it to the DLQ). Otherwise a message that
+                # fails once but succeeds on retry would be marked FAILED.
+                if final:
                     cur.execute(
                         "UPDATE notification_jobs SET status = 'FAILED', updated_at = now() WHERE id = %s",
                         (job_id,),
@@ -204,6 +218,21 @@ def handler(event, context):
             )
             logger.info("Delivered: jobId=%s sesMessageId=%s", job_id, ses_message_id)
 
+        except PermanentSendError as exc:
+            # Keep the claim: retrying cannot help, and a redelivery of this
+            # message should be skipped as already handled.
+            logger.warning("Permanent failure, not retrying: jobId=%s error=%s", job_id, exc)
+            try:
+                record_delivery_attempt(
+                    job_id, channel, attempt_number, success=False,
+                    error_message=str(exc), final=True,
+                )
+            except Exception:
+                logger.exception("Failed to record permanent failure for %s", message_id)
+                if claimed:
+                    release_claim(job_id, channel)
+                batch_item_failures.append({"itemIdentifier": message_id})
+
         except Exception as exc:
             logger.exception("Failed to process message %s", message_id)
 
@@ -213,7 +242,8 @@ def handler(event, context):
             if job_id and channel:
                 try:
                     record_delivery_attempt(
-                        job_id, channel, attempt_number, success=False, error_message=str(exc)
+                        job_id, channel, attempt_number, success=False,
+                        error_message=str(exc), final=attempt_number >= MAX_RECEIVE_COUNT,
                     )
                 except Exception:
                     logger.exception("Also failed to record failure in DB for %s", message_id)
