@@ -1,7 +1,10 @@
 <a routerLink="/" class="back">← All jobs</a>
 
 @if (error(); as message) {
-  <p class="notice error">{{ message }}</p>
+  <p class="notice error" role="alert">
+    {{ message }}
+    <button type="button" class="secondary small" (click)="poll()">Try again</button>
+  </p>
 }
 
 @if (job(); as j) {
@@ -13,7 +16,7 @@
     <app-status-badge [status]="j.status" />
   </section>
 
-  @if (j.status === 'PENDING' || j.status === 'PROCESSING') {
+  @if (!error() && (j.status === 'PENDING' || j.status === 'PROCESSING')) {
     <p class="muted">Waiting for delivery… this page updates automatically.</p>
   }
 

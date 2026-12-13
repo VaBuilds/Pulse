@@ -24,10 +24,19 @@ export class JobDetailPage implements OnInit, OnDestroy {
   protected readonly error = signal<string | null>(null);
 
   ngOnInit(): void {
+    this.poll();
+  }
+
+  /**
+   * Polls until the job reaches a final state so the page shows delivery
+   * without a manual refresh. An error ends the stream, so retrying starts a
+   * new one.
+   */
+  protected poll(): void {
     const jobId = this.route.snapshot.paramMap.get('id')!;
 
-    // Poll until the job reaches a final state so the page shows delivery
-    // without a manual refresh.
+    this.subscription?.unsubscribe();
+    this.error.set(null);
     this.subscription = timer(0, POLL_INTERVAL_MS)
       .pipe(
         switchMap(() => this.notifications.get(jobId)),
